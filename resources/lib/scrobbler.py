@@ -59,6 +59,7 @@ class Session:
         self.resolved_item = None
         self.started = False
         self.paused = False
+        self.pause_mismatch = 0
         self.speed = 1
         self.position = 0.0
         self.total = 0.0
@@ -172,6 +173,14 @@ class Scrobbler:
 
     def _track(self, session, status, payload):
         if status == 'skip':
+            path = session.path or self.player.playing_file()
+            if (payload.startswith(playerlib.NO_IDS_REASONS) and path and settings.get_bool(settings.RETRY_LATE_IDS)
+                    and time.time() - session.created < LATE_IDS_WINDOW):
+                # whoever gave up on a stream without ids, it is too early: tick() keeps looking until the window ends
+                session.path = path
+                session.sampled_at = time.time()
+                utils.log('late ids: giving up on "%s" deferred, asked by %s() %.1f s in' % (payload, sys._getframe(1).f_code.co_name, time.time() - session.created))
+                return
             utils.log('not tracked: %s' % payload)
             session.ignored = True
             kind, dbid = playerlib.library_identity()
@@ -288,6 +297,19 @@ class Scrobbler:
                 session.played += self._watched_since(session, sample[0], now)
                 session.position, session.total = sample
                 session.sampled_at = now
+                # a pause/resume Kodi did not announce (a silent playback restart resumes playback): the real state
+                # corrects the session after two samples in a row. Only with a sample of this session: a stop or a
+                # switch to the next item, whose own events are still on their way, is not this
+                if not session.ignored:
+                    paused = playerlib.is_paused()
+                    if paused != session.paused:
+                        session.pause_mismatch += 1
+                        if session.pause_mismatch >= 2:
+                            session.pause_mismatch = 0
+                            utils.log('pause state out of step with the player, corrected (paused=%s)' % paused)
+                            self.on_event(('paused' if paused else 'resumed', session.playback_id))
+                    else:
+                        session.pause_mismatch = 0
         if session.ignored:
             return
         if not session.started:
